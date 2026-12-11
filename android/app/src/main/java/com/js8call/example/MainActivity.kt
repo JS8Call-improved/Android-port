@@ -24,7 +24,6 @@ import androidx.navigation.ui.setupWithNavController
 import androidx.preference.PreferenceManager
 import com.google.android.material.navigation.NavigationBarView
 import com.google.android.material.snackbar.Snackbar
-import com.js8call.example.model.EngineState
 import com.js8call.example.service.JS8EngineService
 import com.js8call.example.ui.DecodeViewModel
 import com.js8call.example.ui.MessagesViewModel
@@ -54,7 +53,6 @@ class MainActivity : AppCompatActivity() {
                     val mode = intent.getIntExtra(JS8EngineService.EXTRA_MODE, 0)
                     val driftMs = intent.getIntExtra(JS8EngineService.EXTRA_DRIFT_MS, 0)
                     decodeViewModel.addDecode(utc, snr, dt, freq, text, type, quality, mode, driftMs)
-                    monitorViewModel.updateSnr(snr)
                 }
                 JS8EngineService.ACTION_TX_SENT -> {
                     val text = intent.getStringExtra(JS8EngineService.EXTRA_TX_SENT_TEXT) ?: return
@@ -68,62 +66,18 @@ class MainActivity : AppCompatActivity() {
 
     private val monitorReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                JS8EngineService.ACTION_ENGINE_STATE -> {
-                    val state = when (intent.getStringExtra(JS8EngineService.EXTRA_STATE)) {
-                        JS8EngineService.STATE_RUNNING -> EngineState.RUNNING
-                        JS8EngineService.STATE_STOPPED -> EngineState.STOPPED
-                        JS8EngineService.STATE_STARTING -> EngineState.STARTING
-                        JS8EngineService.STATE_ERROR -> EngineState.ERROR
-                        else -> EngineState.ERROR
-                    }
-                    monitorViewModel.updateState(state)
-                }
-                JS8EngineService.ACTION_SPECTRUM -> {
-                    val bins = intent.getFloatArrayExtra(JS8EngineService.EXTRA_BINS)
-                    val binHz = intent.getFloatExtra(JS8EngineService.EXTRA_BIN_HZ, 0f)
-                    val powerDb = intent.getFloatExtra(JS8EngineService.EXTRA_POWER_DB, 0f)
-                    val peakDb = intent.getFloatExtra(JS8EngineService.EXTRA_PEAK_DB, 0f)
-                    if (bins != null) {
-                        spectrumBroadcastCount += 1
-                        if (spectrumBroadcastCount % 20L == 0L) {
-                            android.util.Log.i(
-                                "JS8MainActivity",
-                                "Spectrum broadcasts: count=$spectrumBroadcastCount bins=${bins.size} binHz=$binHz power=$powerDb peak=$peakDb"
-                            )
-                        }
-                        monitorViewModel.updateSpectrum(bins, binHz, powerDb, peakDb)
-                    }
-                }
-                JS8EngineService.ACTION_AUDIO_DEVICE -> {
-                    val deviceName = intent.getStringExtra(JS8EngineService.EXTRA_AUDIO_DEVICE) ?: "Unknown"
-                    monitorViewModel.updateAudioDevice(deviceName)
-                }
-                JS8EngineService.ACTION_ERROR -> {
-                    val message = intent.getStringExtra(JS8EngineService.EXTRA_ERROR_MESSAGE) ?: "Unknown error"
-                    monitorViewModel.onError(message)
-                }
-                JS8EngineService.ACTION_AUDIO_DEVICE_LOST -> {
-                    val device = intent.getStringExtra(JS8EngineService.EXTRA_AUDIO_DEVICE) ?: "Audio device"
-                    val message = getString(R.string.monitor_audio_device_lost, device)
-                    monitorViewModel.onError(message)
-                    if (!onMonitorTab) Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-                }
-                JS8EngineService.ACTION_RADIO_FREQUENCY -> {
-                    val frequencyHz = intent.getLongExtra(JS8EngineService.EXTRA_RADIO_FREQUENCY_HZ, 0L)
-                    if (frequencyHz > 0) {
-                        monitorViewModel.updateFrequency(frequencyHz)
-                    }
-                }
-                JS8EngineService.ACTION_TIME_DRIFT -> {
-                    val driftMs = intent.getLongExtra(JS8EngineService.EXTRA_TIME_DRIFT_MS, 0L)
-                    monitorViewModel.updateTimeDrift(driftMs)
-                }
-                JS8EngineService.ACTION_RIG_STATUS -> {
-                    val connected = intent.getBooleanExtra(JS8EngineService.EXTRA_RIG_CONNECTED, false)
-                    monitorViewModel.updateRigConnected(connected)
-                }
+            val bins = intent.getFloatArrayExtra(JS8EngineService.EXTRA_BINS) ?: return
+            val binHz = intent.getFloatExtra(JS8EngineService.EXTRA_BIN_HZ, 0f)
+            val powerDb = intent.getFloatExtra(JS8EngineService.EXTRA_POWER_DB, 0f)
+            val peakDb = intent.getFloatExtra(JS8EngineService.EXTRA_PEAK_DB, 0f)
+            spectrumBroadcastCount += 1
+            if (spectrumBroadcastCount % 20L == 0L) {
+                android.util.Log.i(
+                    "JS8MainActivity",
+                    "Spectrum broadcasts: count=$spectrumBroadcastCount bins=${bins.size} binHz=$binHz power=$powerDb peak=$peakDb"
+                )
             }
+            monitorViewModel.updateSpectrum(bins, binHz, powerDb, peakDb)
         }
     }
 
@@ -170,6 +124,16 @@ class MainActivity : AppCompatActivity() {
         messagesViewModel = ViewModelProvider(this)[MessagesViewModel::class.java]
         decodeViewModel.loadPersistedDecodesIfEnabled()
 
+        monitorViewModel.status.observe(this) { status ->
+            if (!status.isRunning) monitorViewModel.clearSpectrum()
+        }
+        monitorViewModel.notice.observe(this) { notice ->
+            if (notice != null && notice.showOutsideMonitor && !onMonitorTab) {
+                Toast.makeText(this, notice.message, Toast.LENGTH_LONG).show()
+                monitorViewModel.acknowledgeNotice(notice)
+            }
+        }
+
         // Observe unread count for badge on Messages tab
         messagesViewModel.totalUnreadCount.observe(this) { count ->
             val badge = bottomNav.getOrCreateBadge(R.id.navigation_messages)
@@ -215,18 +179,8 @@ class MainActivity : AppCompatActivity() {
         LocalBroadcastManager.getInstance(this)
             .registerReceiver(decodeReceiver, filter)
 
-        val monitorFilter = IntentFilter().apply {
-            addAction(JS8EngineService.ACTION_ENGINE_STATE)
-            addAction(JS8EngineService.ACTION_SPECTRUM)
-            addAction(JS8EngineService.ACTION_AUDIO_DEVICE)
-            addAction(JS8EngineService.ACTION_ERROR)
-            addAction(JS8EngineService.ACTION_AUDIO_DEVICE_LOST)
-            addAction(JS8EngineService.ACTION_RADIO_FREQUENCY)
-            addAction(JS8EngineService.ACTION_TIME_DRIFT)
-            addAction(JS8EngineService.ACTION_RIG_STATUS)
-        }
         LocalBroadcastManager.getInstance(this)
-            .registerReceiver(monitorReceiver, monitorFilter)
+            .registerReceiver(monitorReceiver, IntentFilter(JS8EngineService.ACTION_SPECTRUM))
     }
 
     override fun onStop() {

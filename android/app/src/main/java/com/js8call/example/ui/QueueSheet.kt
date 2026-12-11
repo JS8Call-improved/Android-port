@@ -46,8 +46,8 @@ class QueueSheet : BottomSheetDialogFragment() {
             empty.isVisible = queue.isEmpty()
             cancelAll.isVisible = queue.any { !it.sending }
         }
-        monitorViewModel.isRunning.observe(viewLifecycleOwner) { running ->
-            waiting.isVisible = !running
+        monitorViewModel.status.observe(viewLifecycleOwner) { status ->
+            waiting.isVisible = !status.isRunning
         }
     }
 

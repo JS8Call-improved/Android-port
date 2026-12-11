@@ -10,25 +10,16 @@ enum class EngineState {
     ERROR
 }
 
-/**
- * Monitoring status information.
- */
- data class MonitorStatus(
+/** Current monitor state published by the engine service. */
+data class MonitorStatus(
     val state: EngineState = EngineState.STOPPED,
-    val snr: Int = 0,
-    val powerDb: Float = 0f,
-    val peakDb: Float = 0f,
-    val frequency: Long = 14078000, // Default to 20m JS8 frequency
-    val audioDevice: String = "Unknown",
-    val txOffsetHz: Float = 1500f, // Default TX offset
-    val timeDriftMs: Long = 0L,
-    val errorMessage: String? = null
+    val rigConnected: Boolean = false,
+    val dialFrequencyHz: Long? = null,
+    val audioDevice: String? = null,
+    val timeDriftMs: Long = 0L
 ) {
     val isRunning: Boolean
         get() = state == EngineState.RUNNING
-
-    val isStopped: Boolean
-        get() = state == EngineState.STOPPED
 }
 
 /**

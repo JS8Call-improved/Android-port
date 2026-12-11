@@ -34,6 +34,7 @@ import com.js8call.core.UsbSerialBridge
 import com.js8call.core.UsbSerialPortCatalog
 import com.js8call.example.MainActivity
 import com.js8call.example.model.DecodedMessage
+import com.js8call.example.model.EngineState
 import com.js8call.example.model.TransmitMessage
 import com.js8call.example.ui.AudioDevices
 import com.js8call.example.MessageLogWriter
@@ -95,19 +96,20 @@ class JS8EngineService : Service() {
     private val messageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val messageRepository by lazy { MessageRepository.getInstance(applicationContext) }
     private val transmitQueue by lazy { TransmitQueue.getInstance(applicationContext) }
+    private val monitorStatus by lazy { MonitorStatusStore.getInstance(applicationContext) }
     private var engineReadyForTx = false
     private var engine: JS8Engine? = null
     private var audioHelper: JS8AudioHelper? = null
     private var rigCtlClient: RigCtlClient? = null
-    private var rigCtlConnected: Boolean = false
+    @Volatile private var rigCtlConnected: Boolean = false
     private var rigCtlErrorShown: Boolean = false
     private var rigControlMode: String = "none"
     private var hamlibRigControl: HamlibRigControl? = null
-    private var hamlibRigConnected: Boolean = false
-    private var rtsPttConnected: Boolean = false
-    private var trusdxConnected: Boolean = false
-    private var qmxConnected: Boolean = false
-    private var uvproConnected: Boolean = false
+    @Volatile private var hamlibRigConnected: Boolean = false
+    @Volatile private var rtsPttConnected: Boolean = false
+    @Volatile private var trusdxConnected: Boolean = false
+    @Volatile private var qmxConnected: Boolean = false
+    @Volatile private var uvproConnected: Boolean = false
     private var rtsPttTransport: SerialTransport? = null
     private var usbSerialBridge: UsbSerialBridge? = null
     private var bluetoothSerialBridge: BluetoothSerialBridge? = null
@@ -152,9 +154,7 @@ class JS8EngineService : Service() {
             val lost = removed.firstOrNull { it.id == selectedAudioDeviceId } ?: return
             val name = AudioDevices.nameFor(lost) ?: "Audio device"
             Log.w(TAG, "Selected audio device removed: $name (ID: ${lost.id}); stopping engine")
-            stopEngine()
-            broadcastAudioDeviceLost(name)
-            stopSelf()
+            stopMonitoringWithError(getString(R.string.monitor_audio_device_lost, name), showOutsideMonitor = true)
         }
     }
     private val txHandlerThread = HandlerThread("Js8Tx")
@@ -219,14 +219,14 @@ class JS8EngineService : Service() {
                 if (message == null || txSentStartMs != 0L) {
                     transmitQueue.transmissionComplete(message)
                 } else {
-                    broadcastError("Transmission ended before audio started")
+                    reportMonitorWarning("Transmission ended before audio started")
                     transmitQueue.transmissionFailed(message, permanent = true)
                 }
                 broadcastTxSent()
                 if (isRigControlConnected()) {
                     requestRigPtt(false, generation) { released ->
                         if (!isCurrentTxGeneration(generation)) return@requestRigPtt
-                        if (!released) broadcastError("Failed to release PTT after transmission")
+                        if (!released) reportMonitorWarning("Failed to release PTT after transmission")
                         stopTxMonitor()
                         processTxQueue()
                     }
@@ -333,12 +333,13 @@ class JS8EngineService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 Log.i(TAG, "Starting engine")
-                // Get preferred device ID from intent
-                if (intent.hasExtra(EXTRA_AUDIO_DEVICE_ID)) {
-                    selectedAudioDeviceId = intent.getIntExtra(EXTRA_AUDIO_DEVICE_ID, -1)
-                    Log.i(TAG, "Start requested with device ID: $selectedAudioDeviceId")
+                if (engine == null && !engineStartInProgress) {
+                    if (intent.hasExtra(EXTRA_AUDIO_DEVICE_ID)) {
+                        selectedAudioDeviceId = intent.getIntExtra(EXTRA_AUDIO_DEVICE_ID, -1)
+                        Log.i(TAG, "Start requested with device ID: $selectedAudioDeviceId")
+                    }
+                    updateDialFromPrefs()
                 }
-                updateDialFromPrefs()
                 updatePskReporterState()
                 startForegroundService()
                 startEngine()
@@ -357,9 +358,9 @@ class JS8EngineService : Service() {
                 val frequencyHz = intent.getLongExtra(EXTRA_FREQUENCY_HZ, 0L)
                 Log.i(TAG, "Setting frequency to $frequencyHz Hz")
                 if (frequencyHz > 0) {
-                    currentDialHz = frequencyHz
+                    updateDialFrequency(frequencyHz)
+                    setFrequency(frequencyHz)
                 }
-                setFrequency(frequencyHz)
             }
             ACTION_TIME_SYNC_ONCE -> {
                 Log.i(TAG, "One-shot time sync armed; waiting for next decode")
@@ -396,7 +397,8 @@ class JS8EngineService : Service() {
         messageLogger?.shutdown()
 
         transmitQueue.onEnqueued = null
-        stopEngine()
+        val finalState = if (monitorStatus.current.state == EngineState.ERROR) EngineState.ERROR else EngineState.STOPPED
+        stopEngine(finalState)
         txHandlerThread.quitSafely()
     }
 
@@ -494,7 +496,7 @@ class JS8EngineService : Service() {
                     override fun onIoError(message: String) {
                         Log.w(TAG, "TruSDX I/O error: $message")
                         trusdxConnected = false
-                        broadcastError("TruSDX serial link lost")
+                        reportMonitorWarning("TruSDX serial link lost")
                     }
 
                 }
@@ -503,8 +505,9 @@ class JS8EngineService : Service() {
         qmxCatSession = qmxDirectSerial?.let { direct ->
             QmxCatSession(direct, object : QmxCatSession.Listener {
                 override fun onFrequency(frequencyHz: Long) {
-                    currentDialHz = frequencyHz
-                    mainHandler.post { broadcastRadioFrequency(frequencyHz) }
+                    mainHandler.post {
+                        if (qmxDirectSerial === direct) updateDialFrequency(frequencyHz)
+                    }
                 }
 
                 override fun onMessage(message: String) {
@@ -514,7 +517,7 @@ class JS8EngineService : Service() {
                 override fun onIoError(message: String) {
                     Log.w(TAG, "QMX CAT I/O error: $message")
                     qmxConnected = false
-                    mainHandler.post { broadcastError("QMX CAT link lost") }
+                    reportMonitorWarning("QMX CAT link lost")
                 }
             })
         }
@@ -541,7 +544,7 @@ class JS8EngineService : Service() {
                 if (generation != uvproSessionGeneration) return
                 Log.w(TAG, "UV-Pro I/O error: $message")
                 uvproConnected = false
-                mainHandler.post { broadcastError("UV-Pro Bluetooth link lost") }
+                reportMonitorWarning("UV-Pro Bluetooth link lost")
             }
         })
     }
@@ -550,40 +553,40 @@ class JS8EngineService : Service() {
         val generation = if (resumeGeneration == null) {
             if (engineStartInProgress || engine != null) {
                 Log.w(TAG, "Ignoring duplicate engine start request")
-                broadcastEngineState(if (engineStartInProgress) STATE_STARTING else STATE_RUNNING)
                 return
             }
             if (rigTeardownPending) {
                 Log.w(TAG, "Ignoring engine start while rig teardown is still active")
-                broadcastError("Rig control is still stopping. Please try again.")
-                broadcastEngineState(STATE_STOPPED)
+                reportMonitorWarning("Rig control is still stopping. Please try again.")
+                publishEngineState(EngineState.STOPPED)
                 stopSelf()
                 return
             }
             if (trusdxStartupWorkerActive) {
                 Log.w(TAG, "Ignoring engine start while TruSDX cleanup is still active")
-                broadcastError("TruSDX serial initialization is still stopping. Please try again.")
-                broadcastEngineState(STATE_STOPPED)
+                reportMonitorWarning("TruSDX serial initialization is still stopping. Please try again.")
+                publishEngineState(EngineState.STOPPED)
                 stopSelf()
                 return
             }
             if (qmxStartupWorkerActive) {
                 Log.w(TAG, "Ignoring engine start while QMX cleanup is still active")
-                broadcastError("QMX CAT initialization is still stopping. Please try again.")
-                broadcastEngineState(STATE_STOPPED)
+                reportMonitorWarning("QMX CAT initialization is still stopping. Please try again.")
+                publishEngineState(EngineState.STOPPED)
                 stopSelf()
                 return
             }
             if (uvproWorkersActive.get() > 0) {
                 Log.w(TAG, "Ignoring engine start while UV-Pro cleanup is still active")
-                broadcastError("UV-Pro Bluetooth is still disconnecting. Please try again.")
-                broadcastEngineState(STATE_STOPPED)
+                reportMonitorWarning("UV-Pro Bluetooth is still disconnecting. Please try again.")
+                publishEngineState(EngineState.STOPPED)
                 stopSelf()
                 return
             }
 
             engineStartInProgress = true
             val nextGeneration = ++engineStartGeneration
+            publishEngineState(EngineState.STARTING)
             try {
                 initializeRigControl(nextGeneration)
             } catch (e: Exception) {
@@ -655,7 +658,12 @@ class JS8EngineService : Service() {
                 override fun onError(message: String) {
                     Log.e(TAG, "Engine error: $message")
                     mainHandler.post {
-                        broadcastError(message)
+                        if (generation != engineStartGeneration) return@post
+                        if (engineReadyForTx && engine?.isRunning() == false) {
+                            stopMonitoringWithError(message, showOutsideMonitor = true)
+                        } else {
+                            reportMonitorWarning(message)
+                        }
                     }
                 }
 
@@ -710,14 +718,14 @@ class JS8EngineService : Service() {
                     } else {
                         TRUSDX_AUDIO_SERIAL_NAME
                     }
-                    broadcastAudioDevice(label)
-                    broadcastEngineState(STATE_RUNNING)
+                    publishAudioDevice(label)
+                    publishEngineState(EngineState.RUNNING)
                     startTruSdxRxWorker()
                     scheduleTruSdxRxKeepAlive()
                 } else if (rigControlMode == "btech_uvpro") {
                     Log.i(TAG, "UV-Pro mode active: skipping microphone capture")
-                    broadcastAudioDevice(UVPRO_AUDIO_NAME)
-                    broadcastEngineState(STATE_RUNNING)
+                    publishAudioDevice(UVPRO_AUDIO_NAME)
+                    publishEngineState(EngineState.RUNNING)
                 } else {
                     // Start audio capture with selected device (if any)
                     scoRestartAttempts = 0
@@ -790,8 +798,8 @@ class JS8EngineService : Service() {
         trusdxInitInProgress = false
         trusdxConnected = false
         rigCtlErrorShown = true
-        broadcastError(message)
-        broadcastEngineState(STATE_ERROR)
+        publishEngineState(EngineState.ERROR)
+        monitorStatus.reportNotice(message)
     }
 
     private fun initializeRigControl(generation: Int) {
@@ -1094,14 +1102,14 @@ class JS8EngineService : Service() {
                         Log.i(TAG, "Connected to rigctld at $host:$port")
                     } else {
                         Log.w(TAG, "Failed to connect to rigctld at $host:$port")
-                        broadcastError("Failed to connect to rigctld. Rig control unavailable.")
+                        reportMonitorWarning("Failed to connect to rigctld. Rig control unavailable.")
                         rigCtlErrorShown = true
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error initializing network rig control", e)
                 mainHandler.post {
-                    broadcastError("Error connecting to rigctld: ${e.message}")
+                    reportMonitorWarning("Error connecting to rigctld: ${e.message}")
                     rigCtlErrorShown = true
                 }
             }
@@ -1120,7 +1128,7 @@ class JS8EngineService : Service() {
         Log.i(TAG, "Hamlib rig model selected: $rigModel")
         if (rigModel <= 0) {
             Log.w(TAG, "Hamlib rig model not selected")
-            broadcastError("Select a Hamlib rig model before enabling serial control.")
+            reportMonitorWarning("Select a Hamlib rig model before enabling serial control.")
             rigCtlErrorShown = true
             return
         }
@@ -1128,7 +1136,7 @@ class JS8EngineService : Service() {
         val selection = resolveSerialSelection(selectedPort, prefs)
         if (selection == null) {
             Log.w(TAG, "Invalid serial port selection: $selectedPort")
-            broadcastError("Invalid serial port selection for Hamlib control.")
+            reportMonitorWarning("Invalid serial port selection for Hamlib control.")
             rigCtlErrorShown = true
             return
         }
@@ -1150,7 +1158,7 @@ class JS8EngineService : Service() {
         val selection = resolveSerialSelection(selectedPort, prefs)
         if (selection == null) {
             Log.w(TAG, "Invalid serial port selection: $selectedPort")
-            broadcastError("Invalid serial port selection for RTS PTT control.")
+            reportMonitorWarning("Invalid serial port selection for RTS PTT control.")
             rigCtlErrorShown = true
             return
         }
@@ -1210,7 +1218,7 @@ class JS8EngineService : Service() {
                 }
             }
             Log.w(TAG, "No USB serial device found for RTS PTT")
-            broadcastError("No USB serial device found for RTS PTT control.")
+            reportMonitorWarning("No USB serial device found for RTS PTT control.")
             rigCtlErrorShown = true
             return
         }
@@ -1225,7 +1233,7 @@ class JS8EngineService : Service() {
                     openRtsSerialUsbInternal(usbDevice.deviceId, portIndex, params)
                 } else {
                     Log.w(TAG, "USB permission denied for RTS PTT device")
-                    broadcastError("USB permission denied. Please grant USB access in Settings.")
+                    reportMonitorWarning("USB permission denied. Please grant USB access in Settings.")
                     rigCtlErrorShown = true
                 }
             }
@@ -1257,7 +1265,7 @@ class JS8EngineService : Service() {
                     Log.i(TAG, "RTS PTT USB serial opened device=$deviceId port=$portIndex")
                 } else {
                     Log.w(TAG, "RTS PTT USB serial open failed for device=$deviceId port=$portIndex")
-                    broadcastError("Failed to open USB serial port for RTS PTT control.")
+                    reportMonitorWarning("Failed to open USB serial port for RTS PTT control.")
                     rigCtlErrorShown = true
                 }
             }
@@ -1272,14 +1280,14 @@ class JS8EngineService : Service() {
         val address = selection.btAddress
         if (address == null) {
             Log.w(TAG, "Bluetooth address missing for RTS PTT")
-            broadcastError("No Bluetooth serial device selected for RTS PTT control.")
+            reportMonitorWarning("No Bluetooth serial device selected for RTS PTT control.")
             rigCtlErrorShown = true
             return
         }
 
         if (BluetoothSerialPortCatalog.findBondedDevice(this, address) == null) {
             Log.w(TAG, "Bluetooth device not paired or unavailable: $address")
-            broadcastError("Bluetooth serial device not available. Check pairing and settings.")
+            reportMonitorWarning("Bluetooth serial device not available. Check pairing and settings.")
             rigCtlErrorShown = true
             return
         }
@@ -1307,10 +1315,10 @@ class JS8EngineService : Service() {
                     val detail = bluetoothSerialBridge?.getLastError().orEmpty()
                     if (detail.isNotBlank()) {
                         Log.w(TAG, "RTS PTT Bluetooth open failed for addr=$address port=${selection.portIndex}: $detail")
-                        broadcastError("Failed to open Bluetooth serial port for RTS PTT control: $detail")
+                        reportMonitorWarning("Failed to open Bluetooth serial port for RTS PTT control: $detail")
                     } else {
                         Log.w(TAG, "RTS PTT Bluetooth open failed for addr=$address port=${selection.portIndex}")
-                        broadcastError("Failed to open Bluetooth serial port for RTS PTT control.")
+                        reportMonitorWarning("Failed to open Bluetooth serial port for RTS PTT control.")
                     }
                     rigCtlErrorShown = true
                 }
@@ -1367,7 +1375,7 @@ class JS8EngineService : Service() {
                 }
             }
             Log.w(TAG, "No USB serial device found for Hamlib")
-            broadcastError("No USB serial device found for Hamlib control.")
+            reportMonitorWarning("No USB serial device found for Hamlib control.")
             rigCtlErrorShown = true
             return
         }
@@ -1382,7 +1390,7 @@ class JS8EngineService : Service() {
                     openHamlibSerialUsbInternal(rigModel, usbDevice.deviceId, portIndex, params)
                 } else {
                     Log.w(TAG, "USB permission denied for Hamlib device")
-                    broadcastError("USB permission denied. Please grant USB access in Settings.")
+                    reportMonitorWarning("USB permission denied. Please grant USB access in Settings.")
                     rigCtlErrorShown = true
                 }
             }
@@ -1418,7 +1426,7 @@ class JS8EngineService : Service() {
                     hamlibRigConnected = false
                     rigCtlErrorShown = true
                     Log.w(TAG, "Hamlib USB pre-open failed for device=$deviceId port=$portIndex")
-                    broadcastError("Failed to open USB serial port for Hamlib control.")
+                    reportMonitorWarning("Failed to open USB serial port for Hamlib control.")
                 }
                 return@Thread
             }
@@ -1445,10 +1453,10 @@ class JS8EngineService : Service() {
                     val detail = hamlib?.getLastError().orEmpty()
                     if (detail.isNotBlank()) {
                         Log.w(TAG, "Hamlib rig open failed: $detail")
-                        broadcastError("Failed to open Hamlib rig: $detail")
+                        reportMonitorWarning("Failed to open Hamlib rig: $detail")
                     } else {
                         Log.w(TAG, "Hamlib rig open failed")
-                        broadcastError("Failed to open Hamlib rig. Check serial connection and settings.")
+                        reportMonitorWarning("Failed to open Hamlib rig. Check serial connection and settings.")
                     }
                     rigCtlErrorShown = true
                 }
@@ -1464,14 +1472,14 @@ class JS8EngineService : Service() {
         val address = selection.btAddress
         if (address == null) {
             Log.w(TAG, "Bluetooth address missing for Hamlib")
-            broadcastError("No Bluetooth serial device selected for Hamlib control.")
+            reportMonitorWarning("No Bluetooth serial device selected for Hamlib control.")
             rigCtlErrorShown = true
             return
         }
 
         if (BluetoothSerialPortCatalog.findBondedDevice(this, address) == null) {
             Log.w(TAG, "Bluetooth device not paired or unavailable: $address")
-            broadcastError("Bluetooth serial device not available. Check pairing and settings.")
+            reportMonitorWarning("Bluetooth serial device not available. Check pairing and settings.")
             rigCtlErrorShown = true
             return
         }
@@ -1497,10 +1505,10 @@ class JS8EngineService : Service() {
                     rigCtlErrorShown = true
                     if (detail.isNotBlank()) {
                         Log.w(TAG, "Hamlib Bluetooth pre-open failed for addr=$address port=${selection.portIndex}: $detail")
-                        broadcastError("Failed to open Bluetooth serial port for Hamlib control: $detail")
+                        reportMonitorWarning("Failed to open Bluetooth serial port for Hamlib control: $detail")
                     } else {
                         Log.w(TAG, "Hamlib Bluetooth pre-open failed for addr=$address port=${selection.portIndex}")
-                        broadcastError("Failed to open Bluetooth serial port for Hamlib control.")
+                        reportMonitorWarning("Failed to open Bluetooth serial port for Hamlib control.")
                     }
                 }
                 return@Thread
@@ -1528,10 +1536,10 @@ class JS8EngineService : Service() {
                     val detail = hamlib?.getLastError().orEmpty()
                     if (detail.isNotBlank()) {
                         Log.w(TAG, "Hamlib rig open failed: $detail")
-                        broadcastError("Failed to open Hamlib rig: $detail")
+                        reportMonitorWarning("Failed to open Hamlib rig: $detail")
                     } else {
                         Log.w(TAG, "Hamlib rig open failed")
-                        broadcastError("Failed to open Hamlib rig. Check serial connection and settings.")
+                        reportMonitorWarning("Failed to open Hamlib rig. Check serial connection and settings.")
                     }
                     rigCtlErrorShown = true
                 }
@@ -1644,7 +1652,13 @@ class JS8EngineService : Service() {
         val portIndex: Int
     )
 
-    private fun stopEngine() {
+    private fun stopMonitoringWithError(message: String, showOutsideMonitor: Boolean = false) {
+        stopEngine(EngineState.ERROR)
+        monitorStatus.reportNotice(message, showOutsideMonitor)
+        stopSelf()
+    }
+
+    private fun stopEngine(finalState: EngineState = EngineState.STOPPED) {
         try {
             engineReadyForTx = false
             txHeldForRig = false
@@ -1779,12 +1793,12 @@ class JS8EngineService : Service() {
             engine?.close()
             engine = null
 
-            broadcastEngineState(STATE_STOPPED)
             Log.i(TAG, "Engine stopped")
 
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping engine", e)
         } finally {
+            publishEngineState(finalState)
             // Must run after the decodes this session already queued
             mainHandler.post {
                 try {
@@ -1804,18 +1818,10 @@ class JS8EngineService : Service() {
         }
     }
 
-    private fun broadcastEngineState(state: String) {
-        engineReadyForTx = state == STATE_RUNNING
-        val intent = Intent(ACTION_ENGINE_STATE).apply {
-            putExtra(EXTRA_STATE, state)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
-
-        // The connected flags are assigned in too many places to broadcast from
-        // each one, so poll while the engine runs. Every poll sends, not only
-        // changes: local broadcasts are not sticky, and a UI that attaches
-        // late or missed one while stopped has no other way to catch up
-        if (state == STATE_RUNNING) {
+    private fun publishEngineState(state: EngineState) {
+        engineReadyForTx = state == EngineState.RUNNING
+        monitorStatus.setEngineState(state, rigConnected = engineReadyForTx && isRigControlConnected())
+        if (engineReadyForTx) {
             startRigStatusPolling()
             processTxQueue()
         } else {
@@ -1827,7 +1833,7 @@ class JS8EngineService : Service() {
     private val rigStatusRunnable = object : Runnable {
         override fun run() {
             val connected = isRigControlConnected()
-            broadcastRigStatus(connected)
+            monitorStatus.update { it.copy(rigConnected = connected) }
             if (connected && txHeldForRig) {
                 txHeldForRig = false
                 processTxQueue()
@@ -1844,14 +1850,6 @@ class JS8EngineService : Service() {
 
     private fun stopRigStatusPolling() {
         rigStatusHandler.removeCallbacks(rigStatusRunnable)
-        broadcastRigStatus(false)
-    }
-
-    private fun broadcastRigStatus(connected: Boolean) {
-        val intent = Intent(ACTION_RIG_STATUS).apply {
-            putExtra(EXTRA_RIG_CONNECTED, connected)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
     }
 
     // Shared with injected decodes
@@ -1937,7 +1935,7 @@ class JS8EngineService : Service() {
             .putLong(PREF_TIME_DRIFT_MS, driftMs)
             .apply()
         Log.i(TAG, "Time drift applied: $driftMs ms")
-        broadcastTimeDrift(driftMs)
+        monitorStatus.update { it.copy(timeDriftMs = driftMs) }
         // TX slots are computed against the drifted clock now; reschedule.
         scheduleHeartbeat(false)
     }
@@ -1949,14 +1947,7 @@ class JS8EngineService : Service() {
             engine?.setTimeDriftMs(driftMs)
             Log.i(TAG, "Time drift restored: $driftMs ms")
         }
-        broadcastTimeDrift(driftMs)
-    }
-
-    private fun broadcastTimeDrift(driftMs: Long) {
-        val intent = Intent(ACTION_TIME_DRIFT).apply {
-            putExtra(EXTRA_TIME_DRIFT_MS, driftMs)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+        monitorStatus.update { it.copy(timeDriftMs = driftMs) }
     }
 
     private fun broadcastSpectrum(
@@ -1986,32 +1977,26 @@ class JS8EngineService : Service() {
         LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
     }
 
-    private fun broadcastError(message: String) {
-        val intent = Intent(ACTION_ERROR).apply {
-            putExtra(EXTRA_ERROR_MESSAGE, message)
+    private fun reportMonitorWarning(message: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val generation = engineStartGeneration
+            mainHandler.post {
+                if (generation == engineStartGeneration) reportMonitorWarning(message)
+            }
+            return
         }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+        // Keep the reason monitoring stopped until the UI has seen it.
+        if (monitorStatus.current.state != EngineState.ERROR) monitorStatus.reportNotice(message)
     }
 
-    private fun broadcastAudioDevice(deviceName: String) {
-        val intent = Intent(ACTION_AUDIO_DEVICE).apply {
-            putExtra(EXTRA_AUDIO_DEVICE, deviceName)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+    private fun publishAudioDevice(deviceName: String) {
+        monitorStatus.update { it.copy(audioDevice = deviceName) }
     }
 
-    private fun broadcastAudioDeviceLost(deviceName: String) {
-        val intent = Intent(ACTION_AUDIO_DEVICE_LOST).apply {
-            putExtra(EXTRA_AUDIO_DEVICE, deviceName)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
-    }
-
-    private fun broadcastRadioFrequency(frequencyHz: Long) {
-        val intent = Intent(ACTION_RADIO_FREQUENCY).apply {
-            putExtra(EXTRA_RADIO_FREQUENCY_HZ, frequencyHz)
-        }
-        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+    private fun updateDialFrequency(frequencyHz: Long) {
+        if (frequencyHz <= 0) return
+        currentDialHz = frequencyHz
+        monitorStatus.update { it.copy(dialFrequencyHz = frequencyHz) }
     }
 
     private fun getActiveAudioDevice(): String {
@@ -2131,14 +2116,14 @@ class JS8EngineService : Service() {
                 val speakerEnabled = deviceId == TRUSDX_AUDIO_SPEAKER_ID
                 val ok = trusdxSerialSession?.setSpeakerEnabled(speakerEnabled) == true
                 if (!ok) {
-                    broadcastError("Failed to update TruSDX speaker mode")
+                    reportMonitorWarning("Failed to update TruSDX speaker mode")
                 }
                 val label = if (speakerEnabled) TRUSDX_AUDIO_SPEAKER_NAME else TRUSDX_AUDIO_SERIAL_NAME
-                broadcastAudioDevice(label)
+                publishAudioDevice(label)
                 return
             }
             if (rigControlMode == "btech_uvpro") {
-                broadcastAudioDevice(UVPRO_AUDIO_NAME)
+                publishAudioDevice(UVPRO_AUDIO_NAME)
                 return
             }
 
@@ -2160,7 +2145,7 @@ class JS8EngineService : Service() {
 
         } catch (e: Exception) {
             Log.e(TAG, "Error switching audio device", e)
-            broadcastError("Error switching audio device: ${e.message}")
+            reportMonitorWarning("Error switching audio device: ${e.message}")
         }
     }
 
@@ -2231,18 +2216,22 @@ class JS8EngineService : Service() {
     }
 
     private fun startAudioCaptureInternal(activeEngine: JS8Engine, deviceId: Int) {
-        audioHelper = buildAudioHelper(activeEngine, deviceId)
-        if (audioHelper?.startCapture() == true) {
-            Log.i(TAG, "Audio capture started with device ID: $deviceId")
-            val deviceName = getActiveAudioDevice()
-            broadcastAudioDevice(deviceName)
-            updateOutputDeviceForInput(deviceId)
-            broadcastEngineState(STATE_RUNNING)
-            scheduleScoSilenceCheck()
-        } else {
-            Log.e(TAG, "Failed to start audio capture")
-            broadcastError("Failed to start audio capture")
+        try {
+            val helper = buildAudioHelper(activeEngine, deviceId)
+            audioHelper = helper
+            if (helper.startCapture()) {
+                Log.i(TAG, "Audio capture started with device ID: $deviceId")
+                publishAudioDevice(getActiveAudioDevice())
+                updateOutputDeviceForInput(deviceId)
+                publishEngineState(EngineState.RUNNING)
+                scheduleScoSilenceCheck()
+                return
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting audio capture", e)
         }
+        Log.e(TAG, "Failed to start audio capture")
+        stopMonitoringWithError("Failed to start audio capture")
     }
 
     private fun handleTruSdxAudioFrame(samplesU8: ByteArray) {
@@ -2511,7 +2500,7 @@ class JS8EngineService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
                 Log.w(TAG, "BLUETOOTH_CONNECT permission not granted; SCO routing unavailable")
-                broadcastError("Bluetooth permission required for SCO routing")
+                reportMonitorWarning("Bluetooth permission required for SCO routing")
                 return
             }
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -2522,7 +2511,7 @@ class JS8EngineService : Service() {
             if (commDevice == null) {
                 Log.w(TAG, "No available communication device matches SCO input; falling back to SCO start")
                 if (!startBluetoothScoLegacy(audioManager, priorMode)) {
-                    broadcastError("Failed to start Bluetooth SCO routing")
+                    reportMonitorWarning("Failed to start Bluetooth SCO routing")
                 }
                 return
             }
@@ -2541,7 +2530,7 @@ class JS8EngineService : Service() {
                 audioManager.mode = priorMode
                 Log.w(TAG, "Failed to set communication device for SCO; falling back to SCO start")
                 if (!startBluetoothScoLegacy(audioManager, priorMode)) {
-                    broadcastError("Failed to start Bluetooth SCO routing")
+                    reportMonitorWarning("Failed to start Bluetooth SCO routing")
                 }
             }
         } else {
@@ -2557,7 +2546,7 @@ class JS8EngineService : Service() {
             } catch (e: SecurityException) {
                 audioManager.mode = priorMode
                 Log.w(TAG, "Failed to start Bluetooth SCO", e)
-                broadcastError("Bluetooth permission required for SCO routing")
+                reportMonitorWarning("Bluetooth permission required for SCO routing")
             }
         }
     }
@@ -2868,7 +2857,7 @@ class JS8EngineService : Service() {
                     updateLastTxMessage(payloadText, directed, submode, audioFrequencyHz)
                     startTxMonitor(message)
                 } else {
-                    broadcastError("Failed to start transmit")
+                    reportMonitorWarning("Failed to start transmit")
                     if (transmitQueue.transmissionFailed(message, permanent)) processTxQueue()
                 }
             }
@@ -3187,7 +3176,7 @@ class JS8EngineService : Service() {
         engine?.stopTransmit()
         txMonitorWasAudioActive = false
         engine?.setTransmitReady(false)
-        broadcastError(message)
+        reportMonitorWarning(message)
         if (!isRigControlConnected()) txHeldForRig = true
         if (transmitQueue.transmissionFailed(transmission)) processTxQueue()
     }
@@ -3697,7 +3686,7 @@ class JS8EngineService : Service() {
     private fun warnMissingCallsign() {
         if (callsignWarningShown) return
         callsignWarningShown = true
-        broadcastError(getString(R.string.error_callsign_required))
+        reportMonitorWarning(getString(R.string.error_callsign_required))
     }
 
     private fun initPskReporter() {
@@ -3728,7 +3717,7 @@ class JS8EngineService : Service() {
     private fun updateDialFromPrefs() {
         val prefs = PreferenceManager.getDefaultSharedPreferences(this)
         val dial = prefs.getString("last_frequency", "")?.trim().orEmpty()
-        currentDialHz = dial.toLongOrNull() ?: currentDialHz
+        dial.toLongOrNull()?.let(::updateDialFrequency)
     }
 
     private fun maybeReportToPskReporter(utc: Int, snr: Int, freq: Float, text: String) {
@@ -4246,13 +4235,14 @@ class JS8EngineService : Service() {
             // A configured rig with no link is a failure to report; with rig
             // control off the pick only stores the dial value, so stay quiet
             if (!rigCtlErrorShown && rigControlMode != "none" && rigControlMode != "rts_ptt") {
-                broadcastError("Rig control is not connected")
+                reportMonitorWarning("Rig control is not connected")
                 rigCtlErrorShown = true
             }
             return
         }
 
         // Run on background thread
+        val generation = engineStartGeneration
         Thread {
             val success = when (rigControlMode) {
                 "network" -> rigCtlClient?.setFrequency(frequencyHz) == true
@@ -4265,6 +4255,7 @@ class JS8EngineService : Service() {
             }
 
             mainHandler.post {
+                if (generation != engineStartGeneration) return@post
                 if (success) {
                     Log.i(TAG, "Frequency set to $frequencyHz Hz")
                 } else {
@@ -4283,9 +4274,9 @@ class JS8EngineService : Service() {
                     }
                     if (!rigCtlErrorShown && rigControlMode != "rts_ptt" && rigControlMode != "btech_uvpro") {
                         if (detail.isNotBlank()) {
-                            broadcastError("Rig control failed: $detail")
+                            reportMonitorWarning("Rig control failed: $detail")
                         } else {
-                            broadcastError("Rig control communication failed")
+                            reportMonitorWarning("Rig control communication failed")
                         }
                         rigCtlErrorShown = true
                     }
@@ -4334,32 +4325,17 @@ class JS8EngineService : Service() {
         const val ACTION_STOP = "com.js8call.example.ACTION_STOP"
         const val ACTION_SWITCH_AUDIO_DEVICE = "com.js8call.example.ACTION_SWITCH_AUDIO_DEVICE"
         const val ACTION_SET_FREQUENCY = "com.js8call.example.ACTION_SET_FREQUENCY"
-        const val ACTION_ENGINE_STATE = "com.js8call.example.ACTION_ENGINE_STATE"
         const val ACTION_DECODE = "com.js8call.example.ACTION_DECODE"
         const val ACTION_SPECTRUM = "com.js8call.example.ACTION_SPECTRUM"
         const val ACTION_DECODE_STARTED = "com.js8call.example.ACTION_DECODE_STARTED"
         const val ACTION_DECODE_FINISHED = "com.js8call.example.ACTION_DECODE_FINISHED"
-        const val ACTION_AUDIO_DEVICE = "com.js8call.example.ACTION_AUDIO_DEVICE"
-        const val ACTION_AUDIO_DEVICE_LOST = "com.js8call.example.ACTION_AUDIO_DEVICE_LOST"
-        const val ACTION_ERROR = "com.js8call.example.ACTION_ERROR"
         const val ACTION_TX_SENT = "com.js8call.example.ACTION_TX_SENT"
-        const val ACTION_RADIO_FREQUENCY = "com.js8call.example.ACTION_RADIO_FREQUENCY"
         const val ACTION_MESSAGE_RECEIVED = "com.js8call.example.ACTION_MESSAGE_RECEIVED"
         const val ACTION_TIME_SYNC_ONCE = "com.js8call.example.ACTION_TIME_SYNC_ONCE"
         const val ACTION_SET_TIME_DRIFT = "com.js8call.example.ACTION_SET_TIME_DRIFT"
-        const val ACTION_TIME_DRIFT = "com.js8call.example.ACTION_TIME_DRIFT"
-        const val ACTION_RIG_STATUS = "com.js8call.example.ACTION_RIG_STATUS"
         const val ACTION_DEBUG_INJECT_DECODE = "com.js8call.example.ACTION_DEBUG_INJECT_DECODE"
 
-        // Engine states
-        const val STATE_STOPPED = "stopped"
-        const val STATE_STARTING = "starting"
-        const val STATE_RUNNING = "running"
-        const val STATE_ERROR = "error"
-
         // Extras
-        const val EXTRA_STATE = "state"
-        const val EXTRA_RIG_CONNECTED = "rig_connected"
         const val EXTRA_UTC = "utc"
         const val EXTRA_SNR = "snr"
         const val EXTRA_DT = "dt"
@@ -4376,13 +4352,10 @@ class JS8EngineService : Service() {
         const val EXTRA_PEAK_DB = "peak_db"
         const val EXTRA_SUBMODES = "submodes"
         const val EXTRA_COUNT = "count"
-        const val EXTRA_AUDIO_DEVICE = "audio_device"
         const val EXTRA_AUDIO_DEVICE_ID = "audio_device_id"
-        const val EXTRA_ERROR_MESSAGE = "error_message"
         const val EXTRA_FREQUENCY_HZ = "frequency_hz"
         const val EXTRA_TX_SENT_TEXT = "tx_sent_text"
         const val EXTRA_TX_SENT_FREQ = "tx_sent_freq"
-        const val EXTRA_RADIO_FREQUENCY_HZ = "radio_frequency_hz"
         const val EXTRA_MESSAGE_FROM = "message_from"
         const val EXTRA_MESSAGE_TEXT = "message_text"
         const val EXTRA_MESSAGE_SNR = "message_snr"

@@ -11,6 +11,7 @@
     <string name="monitor_state_starting">Starting…</string>
     <string name="monitor_time_sync_armed">Time sync armed — will apply on next decode</string>
     <string name="monitor_radio_frequency">Radio Frequency</string>
+    <string name="monitor_frequency_mhz">%1$.6f MHz</string>
 
     <!-- Monitor status strip -->
     <string name="monitor_state_off">Off</string>

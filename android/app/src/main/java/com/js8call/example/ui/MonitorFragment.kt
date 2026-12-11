@@ -24,7 +24,6 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.js8call.example.R
 import com.js8call.example.model.EngineState
-import com.js8call.example.model.MonitorStatus
 import com.js8call.example.model.TransmitState
 import com.js8call.example.service.JS8EngineService
 
@@ -98,6 +97,7 @@ class MonitorFragment : Fragment() {
         waterfallView.onOffsetChanged = { offsetHz ->
             viewModel.setTxOffset(offsetHz)
             waterfallView.txOffsetHz = offsetHz
+            renderTelemetry()
         }
 
         loadFrequencies()
@@ -120,27 +120,19 @@ class MonitorFragment : Fragment() {
     }
 
     private fun observeViewModel() {
-        // Observe status
         viewModel.status.observe(viewLifecycleOwner) { status ->
             renderState()
-            renderTelemetry(status)
-            waterfallView.txOffsetHz = status.txOffsetHz
-
-            // Show error if present
-            status.errorMessage?.let { error ->
-                Snackbar.make(requireView(), error, Snackbar.LENGTH_LONG).show()
-                viewModel.clearError()
-            }
+            renderTelemetry()
+            waterfallView.txOffsetHz = viewModel.txOffsetHz
+            status.dialFrequencyHz?.let(::renderDialFrequency)
         }
 
         transmitViewModel.txState.observe(viewLifecycleOwner) { renderState() }
-
-        viewModel.rigConnected.observe(viewLifecycleOwner) { updateRigIndicator() }
-
-        viewModel.radioFrequency.observe(viewLifecycleOwner) { frequencyHz ->
-            if (frequencyHz != null && frequencyHz > 0) {
-                updateFrequencyFromRadio(frequencyHz)
-            }
+        viewModel.spectrum.observe(viewLifecycleOwner) { renderTelemetry() }
+        viewModel.notice.observe(viewLifecycleOwner) { notice ->
+            if (notice == null) return@observe
+            Snackbar.make(requireView(), notice.message, Snackbar.LENGTH_LONG).show()
+            viewModel.acknowledgeNotice(notice)
         }
     }
 
@@ -165,7 +157,6 @@ class MonitorFragment : Fragment() {
             engineState == EngineState.ERROR -> R.string.monitor_state_error to R.color.message_failed
             else -> R.string.monitor_state_off to R.color.message_pending
         }
-        // The status LiveData ticks at the spectrum rate; skip unchanged paints
         if (labelRes == lastLabelRes && colorRes == lastColorRes) return
         lastLabelRes = labelRes
         lastColorRes = colorRes
@@ -187,7 +178,7 @@ class MonitorFragment : Fragment() {
         val rigEnabled = prefs.getBoolean("rig_control_enabled", false) &&
             prefs.getString("rig_type", "none") != "none"
         val engineState = viewModel.status.value?.state ?: EngineState.STOPPED
-        val connected = viewModel.rigConnected.value == true
+        val connected = viewModel.status.value?.rigConnected == true
         val (colorRes, descRes) = when {
             !rigEnabled -> 0 to 0
             connected -> R.color.snr_excellent to R.string.monitor_rig_connected
@@ -197,7 +188,6 @@ class MonitorFragment : Fragment() {
                 R.color.message_failed to R.string.monitor_rig_disconnected
             else -> R.color.message_pending to R.string.monitor_rig_disconnected
         }
-        // Reached at the spectrum rate through renderState; skip unchanged paints
         if (colorRes == lastRigColorRes && descRes == lastRigDescRes) return
         lastRigColorRes = colorRes
         lastRigDescRes = descRes
@@ -212,16 +202,18 @@ class MonitorFragment : Fragment() {
         rigIndicator.contentDescription = getString(descRes)
     }
 
-    private fun renderTelemetry(status: MonitorStatus) {
-        val offset = getString(R.string.monitor_telemetry, status.txOffsetHz.toInt())
+    private fun renderTelemetry() {
+        val offset = getString(R.string.monitor_telemetry, viewModel.txOffsetHz.toInt())
+        val powerDb = if (viewModel.isRunning) viewModel.spectrum.value?.powerDb ?: 0f else 0f
+        val timeDriftMs = viewModel.status.value?.timeDriftMs ?: 0L
         // A stopped engine reads no power, and a leading placeholder just adds noise
-        telemetryText.text = if (status.powerDb != 0f) {
-            getString(R.string.monitor_telemetry_power, status.powerDb, offset)
+        telemetryText.text = if (powerDb != 0f) {
+            getString(R.string.monitor_telemetry_power, powerDb, offset)
         } else {
             offset
         }
-        driftText.text = if (status.timeDriftMs != 0L) {
-            String.format("%+d ms", status.timeDriftMs)
+        driftText.text = if (timeDriftMs != 0L) {
+            String.format("%+d ms", timeDriftMs)
         } else {
             "0 ms"
         }
@@ -343,9 +335,6 @@ class MonitorFragment : Fragment() {
             return
         }
 
-        // Update view model
-        viewModel.startMonitoring()
-
         // Start service with selected audio device
         val intent = Intent(requireContext(), JS8EngineService::class.java).apply {
             action = JS8EngineService.ACTION_START
@@ -358,9 +347,6 @@ class MonitorFragment : Fragment() {
     }
 
     private fun stopMonitoring() {
-        // Update view model
-        viewModel.stopMonitoring()
-
         // Stop service
         val intent = Intent(requireContext(), JS8EngineService::class.java).apply {
             action = JS8EngineService.ACTION_STOP
@@ -409,7 +395,7 @@ class MonitorFragment : Fragment() {
     }
 
     private fun showAudioDeviceDialog() {
-        val running = viewModel.isRunning.value == true
+        val running = viewModel.isRunning
         AudioDevices.showPicker(requireContext(), running) { device ->
             // A stopped engine has nothing to move, so say what will be used
             val message = if (running) {
@@ -527,31 +513,13 @@ class MonitorFragment : Fragment() {
         requireContext().startService(intent)
     }
 
-    private fun updateFrequencyFromRadio(frequencyHz: Long) {
-        // Find the closest matching frequency in our list
-        var closestIndex = 0
-        var closestDiff = Long.MAX_VALUE
-
-        for (i in frequencyValues.indices) {
-            val freq = frequencyValues[i].toLongOrNull() ?: continue
-            val diff = kotlin.math.abs(freq - frequencyHz)
-            if (diff < closestDiff) {
-                closestDiff = diff
-                closestIndex = i
-            }
-        }
-
-        // Update the label if we found a reasonable match (within 100 kHz)
-        if (closestDiff < 100000) {
-            if (appliedFrequencyIndex == closestIndex) {
-                return
-            }
-            applyFrequency(closestIndex)
-
-            android.util.Log.i("MonitorFragment", "Set frequency to ${frequencyEntries[closestIndex]} based on radio frequency $frequencyHz Hz")
-            Snackbar.make(requireView(), "Radio tuned to ${frequencyEntries[closestIndex]}", Snackbar.LENGTH_SHORT).show()
+    private fun renderDialFrequency(frequencyHz: Long) {
+        val preset = frequencyValues.indexOf(frequencyHz.toString())
+        if (preset >= 0) {
+            applyFrequency(preset, persist = false)
         } else {
-            android.util.Log.d("MonitorFragment", "Radio frequency $frequencyHz Hz doesn't match any preset (closest: ${frequencyValues[closestIndex]} Hz, diff: $closestDiff Hz)")
+            appliedFrequencyIndex = -1
+            frequencyButton.text = getString(R.string.monitor_frequency_mhz, frequencyHz / 1_000_000.0)
         }
     }
 

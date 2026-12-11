@@ -214,7 +214,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
         audioDevicePreference = findPreference("audio_device")
         audioDevicePreference?.setOnPreferenceClickListener {
             val engineRunning = ViewModelProvider(requireActivity())[MonitorViewModel::class.java]
-                .isRunning.value == true
+                .isRunning
             AudioDevices.showPicker(requireContext(), engineRunning) { updateAudioDeviceSummary() }
             true
         }
