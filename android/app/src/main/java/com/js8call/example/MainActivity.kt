@@ -174,6 +174,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQUEST_LOCATION = 2
         private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
         const val ACTION_PROCESS_TX_QUEUE = "com.js8call.example.ACTION_PROCESS_TX_QUEUE"
+        const val EXTRA_OPEN_MESSAGES = "open_messages"
     }
 
     private val prefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
@@ -223,11 +224,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // On recreation, Navigation restores the screen the user was on.
+        if (savedInstanceState == null) handleMessageNotification(intent)
+
         // Check permissions
         checkPermissions()
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(this)
         applyKeepScreenOn(prefs.getBoolean(PREF_KEEP_SCREEN_ON, false))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMessageNotification(intent)
+    }
+
+    private fun handleMessageNotification(intent: Intent) {
+        if (!intent.getBooleanExtra(EXTRA_OPEN_MESSAGES, false)) return
+        val conversationId = intent.getStringExtra(JS8EngineService.EXTRA_MESSAGE_CONVERSATION_ID)
+        if (!conversationId.isNullOrBlank()) openThread(conversationId)
     }
 
     override fun onStart() {
@@ -294,13 +310,18 @@ class MainActivity : AppCompatActivity() {
         return NavigationUI.onNavDestinationSelected(item, navController) || onStack(item.itemId)
     }
 
-    /** Opens [callsign]'s thread on the Messages tab. */
-    fun openThread(callsign: String) {
+    /** Opens the station or group thread on the Messages tab. */
+    fun openThread(conversationId: String) {
+        val currentEntry = navController.currentBackStackEntry
+        if (currentEntry?.destination?.id == R.id.navigation_conversation &&
+            currentEntry.arguments?.getString("callsign") == conversationId
+        ) return
+
         if (bottomNav.selectedItemId != R.id.navigation_messages) {
             bottomNav.selectedItemId = R.id.navigation_messages
-            navController.popBackStack(R.id.navigation_messages, false)
         }
-        navController.navigate(R.id.navigation_conversation, bundleOf("callsign" to callsign))
+        navController.popBackStack(R.id.navigation_messages, false)
+        navController.navigate(R.id.navigation_conversation, bundleOf("callsign" to conversationId))
     }
 
     /**

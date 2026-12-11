@@ -2996,6 +2996,7 @@ class JS8EngineService : Service() {
                     showMessageNotification(
                         messageId,
                         from,
+                        conversationId,
                         if (incomplete) getString(R.string.notification_message_incomplete, text) else text
                     )
                 }
@@ -3018,7 +3019,7 @@ class JS8EngineService : Service() {
         return delivered
     }
 
-    private fun showMessageNotification(messageId: Long, from: String, text: String) {
+    private fun showMessageNotification(messageId: Long, from: String, conversationId: String, text: String) {
         val notificationManager = getSystemService(NotificationManager::class.java)
         
         // Create message notification channel if it doesn't exist
@@ -3033,14 +3034,16 @@ class JS8EngineService : Service() {
             notificationManager.createNotificationChannel(channel)
         }
         
-        // Create intent to open the app
         val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("open_messages", true)
-            putExtra("callsign", from)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            // Extras do not distinguish pending intents for different notifications.
+            data = android.net.Uri.parse("js8call://message/$messageId")
+            putExtra(MainActivity.EXTRA_OPEN_MESSAGES, true)
+            putExtra(EXTRA_MESSAGE_CONVERSATION_ID, conversationId)
         }
         val pendingIntent = PendingIntent.getActivity(
-            this, from.hashCode(), intent,
+            this, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         
@@ -3241,7 +3244,6 @@ class JS8EngineService : Service() {
      * 
      * JS8Call MSG format can be:
      *   FROM: TO MSG payload    (with space, single frame)
-     *   FROM: TO MSGpayload     (without space, bandwidth optimization)
      *   FROM: TO MSG            (multi-frame: command frame)
      *   payload...              (multi-frame: data frames follow)
      */
