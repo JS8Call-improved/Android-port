@@ -14,7 +14,7 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.js8call.example.R
-import com.js8call.example.ui.TransmitViewModel.QueueItem
+import com.js8call.example.service.TransmitQueue.QueueItem
 
 /**
  * Bottom sheet listing queued sends, each one cancelable until it goes to the engine.

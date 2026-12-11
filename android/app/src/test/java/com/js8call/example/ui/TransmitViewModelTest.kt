@@ -3,6 +3,7 @@ package com.js8call.example.ui
 import android.app.Application
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import com.js8call.example.model.TransmitState
+import com.js8call.example.service.TransmitQueue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -43,122 +44,121 @@ class TransmitViewModelTest {
 
     @Test
     fun sendCutOffOnTheAirLeavesTheQueue() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.queueMessage("SECOND", "W1AW")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        viewModel.startTransmitting()
-        assertTrue(viewModel.transmissionFailed())
-        assertEquals(listOf("SECOND"), queuedTexts(viewModel))
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+        val active = queue.beginNextTransmission()!!
+        queue.startTransmitting(active)
+        assertTrue(queue.transmissionFailed(active))
+        assertEquals(listOf("SECOND"), queuedTexts(queue))
     }
 
     @Test
     fun sendFailedBeforeTheAirWaitsAtTheHead() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.queueMessage("SECOND", "W1AW")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        assertFalse(viewModel.transmissionFailed())
-        assertFalse(viewModel.hasActiveTransmission())
-        assertEquals(listOf("FIRST", "SECOND"), queuedTexts(viewModel))
-        assertEquals(TransmitState.QUEUED, viewModel.txState.value)
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+        val active = queue.beginNextTransmission()!!
+        assertFalse(queue.transmissionFailed(active))
+        assertFalse(queue.hasActiveTransmission())
+        assertEquals(listOf("FIRST", "SECOND"), queuedTexts(queue))
+        assertEquals(TransmitState.QUEUED, queue.txState.value)
     }
 
     @Test
     fun refusedSendFailsAndTheQueueMovesOn() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.queueMessage("SECOND", "W1AW")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        assertTrue(viewModel.transmissionFailed(refused = true))
-        assertEquals(listOf("SECOND"), queuedTexts(viewModel))
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+        val active = queue.beginNextTransmission()!!
+        assertTrue(queue.transmissionFailed(active, permanent = true))
+        assertEquals(listOf("SECOND"), queuedTexts(queue))
     }
 
     @Test
     fun failedWithNoSendOfOursMovesOn() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        assertTrue(viewModel.transmissionFailed())
-        assertEquals(listOf("FIRST"), queuedTexts(viewModel))
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        assertTrue(queue.transmissionFailed(null))
+        assertEquals(listOf("FIRST"), queuedTexts(queue))
     }
 
     @Test
     fun cancelSkipsTheSendWithTheEngine() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.queueMessage("SECOND", "W1AW")
-        val active = viewModel.getNextMessage()!!
-        viewModel.beginTransmission(active)
-        viewModel.cancel(active)
-        viewModel.cancelAll()
-        assertEquals(listOf("FIRST"), queuedTexts(viewModel))
-        assertTrue(viewModel.queue.value!!.single().sending)
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+        val active = queue.beginNextTransmission()!!
+        queue.cancel(active)
+        queue.cancelAll()
+        assertEquals(listOf("FIRST"), queuedTexts(queue))
+        assertTrue(queue.queue.value!!.single().sending)
     }
 
     @Test
     fun stopRequeuesASendThatNeverWentOut() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        viewModel.engineStopped()
-        assertFalse(viewModel.hasActiveTransmission())
-        assertEquals("FIRST", viewModel.getNextMessage()?.text)
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.beginNextTransmission()
+        queue.engineStopped()
+        assertFalse(queue.hasActiveTransmission())
+        assertEquals(listOf("FIRST"), queuedTexts(queue))
     }
 
     @Test
     fun stopFailsASendAlreadyOnTheAir() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        viewModel.startTransmitting()
-        viewModel.engineStopped()
-        assertFalse(viewModel.hasActiveTransmission())
-        assertNull(viewModel.getNextMessage())
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        val active = queue.beginNextTransmission()!!
+        queue.startTransmitting(active)
+        queue.engineStopped()
+        assertFalse(queue.hasActiveTransmission())
+        assertTrue(queuedTexts(queue).isEmpty())
     }
 
     @Test
-    fun stopFailsASendThatMayHaveGoneOutUnseen() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        viewModel.stopListening()
-        viewModel.engineStopped()
-        assertNull(viewModel.getNextMessage())
+    fun stopFailsASendThatStartedBetweenMonitorPolls() {
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.beginNextTransmission()
+        queue.markActiveOnAir()
+        queue.engineStopped()
+        assertTrue(queuedTexts(queue).isEmpty())
     }
 
     @Test
     fun serviceSendStaysTransmittingThroughQueueAndCancel() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.startTransmitting()
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.queueMessage("SECOND", "W1AW")
-        assertEquals(TransmitState.TRANSMITTING, viewModel.txState.value)
-        viewModel.cancel(viewModel.getNextMessage()!!)
-        assertEquals(TransmitState.TRANSMITTING, viewModel.txState.value)
+        val queue = TransmitQueue(Application())
+        queue.startTransmitting(null)
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+        assertEquals(TransmitState.TRANSMITTING, queue.txState.value)
+        queue.cancel(queue.queue.value!!.first().message)
+        assertEquals(TransmitState.TRANSMITTING, queue.txState.value)
     }
 
     @Test
-    fun handedBackSendStaysQueuedAfterAnotherSendStarted() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        viewModel.beginTransmission(viewModel.getNextMessage()!!)
-        viewModel.startTransmitting()
-        viewModel.handedBack()
-        assertFalse(viewModel.hasActiveTransmission())
-        assertEquals(listOf("FIRST"), queuedTexts(viewModel))
-        assertEquals(TransmitState.TRANSMITTING, viewModel.txState.value)
+    fun unqueuedCompletionCannotRemoveAQueuedTransmission() {
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        val active = queue.beginNextTransmission()!!
+        queue.startTransmitting(active)
+        queue.transmissionComplete(null)
+        assertTrue(queue.hasActiveTransmission())
+        assertEquals(listOf("FIRST"), queuedTexts(queue))
+        assertEquals(TransmitState.TRANSMITTING, queue.txState.value)
     }
 
     @Test
     fun stopClearsTransmittingWithNoSendOfOurs() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.startTransmitting()
-        viewModel.engineStopped()
-        assertEquals(TransmitState.IDLE, viewModel.txState.value)
+        val queue = TransmitQueue(Application())
+        queue.startTransmitting(null)
+        queue.engineStopped()
+        assertEquals(TransmitState.IDLE, queue.txState.value)
     }
 
-    private fun queuedTexts(viewModel: TransmitViewModel) =
-        viewModel.queue.value.orEmpty().map { it.message.text }
+    private fun queuedTexts(queue: TransmitQueue) =
+        queue.queue.value.orEmpty().map { it.message.text }
 
     @Test
     fun ignoresOtherTrafficAndRelayCommands() {
@@ -172,13 +172,41 @@ class TransmitViewModelTest {
 
     @Test
     fun completionRemovesActiveEntryNotNewHigherPriorityEntry() {
-        val viewModel = TransmitViewModel(Application())
-        viewModel.queueMessage("FIRST", "K1ABC")
-        val active = viewModel.getNextMessage()!!
-        viewModel.beginTransmission(active)
-        viewModel.startTransmitting()
-        viewModel.queueMessage("URGENT", "W1AW", priority = 2)
-        viewModel.transmissionComplete()
-        assertEquals("URGENT", viewModel.getNextMessage()?.text)
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        val active = queue.beginNextTransmission()!!
+        queue.startTransmitting(active)
+        queue.queueMessage("URGENT", "W1AW", priority = 2)
+        queue.transmissionComplete(active)
+        assertEquals("URGENT", queue.beginNextTransmission()?.text)
+    }
+
+    @Test
+    fun autoreplyKicksTheServiceWithoutAnyUiObservers() {
+        val queue = TransmitQueue(Application())
+        var submittedText: String? = null
+        queue.onEnqueued = { submittedText = queue.beginNextTransmission()?.text }
+
+        assertTrue(queue.queueMessage("N0CALL: W1AW ACK", priority = 2))
+
+        assertEquals("N0CALL: W1AW ACK", submittedText)
+        assertTrue(queue.hasActiveTransmission())
+    }
+
+    @Test
+    fun previousCompletionCannotRemoveTheNextSendWithoutAnActivity() {
+        val queue = TransmitQueue(Application())
+        queue.queueMessage("FIRST", "K1ABC")
+        queue.queueMessage("SECOND", "W1AW")
+
+        val first = queue.beginNextTransmission()!!
+        queue.transmissionComplete(first)
+        val second = queue.beginNextTransmission()!!
+        queue.transmissionComplete(first)
+        assertEquals("SECOND", second.text)
+        assertTrue(queue.queue.value!!.single().sending)
+
+        queue.transmissionComplete(second)
+        assertEquals(TransmitState.IDLE, queue.txState.value)
     }
 }

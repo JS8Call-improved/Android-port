@@ -98,13 +98,6 @@ class MonitorFragment : Fragment() {
         waterfallView.onOffsetChanged = { offsetHz ->
             viewModel.setTxOffset(offsetHz)
             waterfallView.txOffsetHz = offsetHz
-
-            // Broadcast offset to service for autoreplies
-            val intent = Intent(requireContext(), JS8EngineService::class.java).apply {
-                action = JS8EngineService.ACTION_SET_TX_OFFSET
-                putExtra(JS8EngineService.EXTRA_TX_OFFSET_HZ, offsetHz)
-            }
-            requireContext().startService(intent)
         }
 
         loadFrequencies()
