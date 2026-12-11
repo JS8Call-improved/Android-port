@@ -22,6 +22,7 @@ val coreNotices by tasks.registering(Sync::class) {
 android {
     namespace = "com.js8call.core"
     compileSdk = 34
+    ndkVersion = providers.gradleProperty("android.ndkVersion").get()
 
     defaultConfig {
         minSdk = 26  // Android 8.0 (required for Oboe)

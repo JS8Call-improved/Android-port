@@ -697,6 +697,8 @@ JS8Engine_Native* js8_engine_create(JNIEnv* env, jobject callback_handler,
   config.symbol_tracking = static_cast<js8core::SymbolTracking>(symbol_tracking);
   config.tracked_sic = tracked_sic != 0;
   config.optional_decode_budget_ms = optional_decode_budget_ms;
+  // Android's decode-finished callback includes optional results from this pass.
+  config.decode_execution = js8core::DecodeExecutionMode::Legacy;
   config.sample_rate_hz = sample_rate_hz;
   config.submodes = (submodes == 0) ? 0x1F : submodes;  // default to all standard submodes
   config.tx_output_rate_hz = (enable_tx_audio_tap != 0) ? 11520 : 0;

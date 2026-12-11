@@ -18,7 +18,7 @@ import kotlin.math.sin
 class JS8EngineReceiveTrackingTest {
     @Test
     fun reportsLinkedCoreVersion() {
-        assertEquals("0.1.0", JS8Engine.coreVersion())
+        assertEquals("1.0.1", JS8Engine.coreVersion())
     }
 
     @Test

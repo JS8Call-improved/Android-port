@@ -42,6 +42,19 @@ cmake --build "$BUILD" --parallel 2 --target \
   js8core-tracking-baseline \
   js8core-engine-tracking-test \
   js8core-decode-control-test \
+  js8core-demodulation-window-test \
+  js8core-candidate-acquisition-test \
+  js8core-sic-filter-test \
+  js8core-alternate-sic-test \
+  js8core-full-rate-timing-test \
+  js8core-sample-accurate-sic-test \
+  js8core-soft-likelihood-test \
+  js8core-iterative-demapping-test \
+  js8core-ldpc-damping-test \
+  js8core-coherent-costas-test \
+  js8core-coherent-likelihood-test \
+  js8core-near-miss-test \
+  js8core-primary-decode-test \
   js8core-wav-decode-test \
   js8core-engine-smoke-test \
   js8core-rig-test \

@@ -15,8 +15,8 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     val isRunning: Boolean get() = monitor.current.isRunning
     internal val notice = monitor.notice
 
-    private val _spectrum = MutableLiveData<SpectrumData>()
-    val spectrum: LiveData<SpectrumData> = _spectrum
+    private val _spectrum = MutableLiveData<SpectrumData?>()
+    val spectrum: LiveData<SpectrumData?> = _spectrum
 
     private val transmitQueue = TransmitQueue.getInstance(application)
     val txOffsetHz: Float get() = transmitQueue.offsetHz

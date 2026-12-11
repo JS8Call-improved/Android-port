@@ -10,6 +10,7 @@ plugins {
 android {
     namespace = "com.js8call.example"
     compileSdk = 34
+    ndkVersion = providers.gradleProperty("android.ndkVersion").get()
 
     defaultConfig {
         applicationId = "com.js8call.example"

@@ -3,21 +3,23 @@
 ## Reviewed revision
 
 - Repository: https://github.com/JS8Call-improved/JS8Core
-- Previous pin: `b826cee2a9da99ea9529b78d5be9f731b76c4aa9`
-- Updated pin: `feaec6fc757796b58ba3cc26fc6fab573014e2e8`
-- Reported library version: `0.1.0`
+- Previous pin: `feaec6fc757796b58ba3cc26fc6fab573014e2e8`
+- Updated pin: `f609849cbd3ae27e2e9b1223a6668e458556baa6` (upstream `main`)
+- Reported library version: `1.0.1`
 
-The version alone does not identify these changes: it remains 0.1.0. Use the
-parent repository's `core/` gitlink for exact provenance. Kotlin hosts can call
+Use the parent repository's `core/` gitlink for exact provenance. Kotlin hosts can call
 `JS8Engine.coreVersion()` to identify the linked library's release version.
 Rebuild the AAR and native consumers together; upstream's appended configuration
 and event fields are source-compatible, not a promise of binary compatibility.
+Android builds use NDK `27.2.12479018` for the C++20 ranges algorithms used by
+this revision.
 
 ## Android receive policy
 
-Upstream now defaults to frequency/timing tracking and guarded trajectory-aware
-interference cancellation. Android deliberately retains the historical decoder
-until target-device validation:
+Upstream now defaults to asynchronous three-tier decoding. Android selects
+`DecodeExecutionMode::Legacy` so the existing JNI decode-finished callback
+continues to cover optional results from the same pass. Android retains its
+explicit tracking and cancellation defaults:
 
 - `symbolTracking = JS8Engine.SymbolTracking.DISABLED`
 - `trackedSic = false`
@@ -97,7 +99,7 @@ from target-device performance. They are not measurements of the production
 
 ## Validation status and release gates
 
-Initial host validation on macOS/AppleClang:
+Historical host validation of `feaec6f` on macOS/AppleClang:
 
 - Fresh Release build: **35/35 CTest tests passed**.
 - Exhaustive parity: **524,288/524,288 bit comparisons**, no mismatches.
